@@ -1,0 +1,344 @@
+---
+title: "Determination of Buffer for SLOO: Real Data"
+author: "Cristina Olimpia Chavez Chong"
+date: "2026-03-24"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+## Overview
+
+This report analyzes the real-data NDVI example using a linear model with covariates
+`elevation`, `southness`, and `slope`. The goal is to assess residual spatial dependence
+and then study buffer selection for spatial leave-one-out (SLOO) cross-validation using a
+bootstrap procedure. The workflow is:
+
+1. fit the baseline OLS model,
+2. define a candidate set of buffer sizes using the SAC = 0.1 criterion,
+3. run the bootstrap + SLOO procedure,
+4. aggregate the bootstrap risk estimates across candidate buffers
+
+
+```{r packages}
+required_pkgs <- c(
+  "dplyr", "ggplot2", "spdep", "readr", "tidyr", "stringr",
+  "sp", "gstat", "fields", "MASS"
+)
+missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs) > 0) {
+  stop(
+    paste0(
+      "Missing packages: ", paste(missing_pkgs, collapse = ", "), "\n",
+      "Install them first."
+    )
+  )
+}
+invisible(lapply(required_pkgs, library, character.only = TRUE))
+```
+
+## Data
+
+
+```{r load-data}
+base_dir <- "C:/Users/crist/OneDrive/Documents/Nuevas_simulaciones"
+realdata_path <- file.path(base_dir, "data/df_final.csv")
+df_final <- read_csv(realdata_path, show_col_types = FALSE)
+```
+
+## OLS model
+
+We first fit the baseline linear model
+\[
+\text{ndvi} = \beta_0 + \beta_1\,\text{elevation} + \beta_2\,\text{southness} + \beta_3\,\text{slope} + \varepsilon.
+\]
+
+```{r ols}
+model <- lm(ndvi ~ elevation + southness + slope, data = df_final)
+summary(model)
+```
+
+
+
+## Bootstrap data-generating mechanism
+
+We first estimate the regression model and the spatial dependence structure from the data.
+
+```{r fit-ols-variogram}
+# Construct analysis dataset
+data_base <- df_final %>%
+  dplyr::select(lon, lat, ndvi, elevation, southness, slope) %>%
+  mutate(id = row_number())
+
+# Fit baseline linear model
+model_base <- lm(ndvi ~ elevation + southness + slope, data = data_base)
+hat_beta <- coef(model_base)
+
+# Build spatial object of residuals
+res_df <- data.frame(residuals = residuals(model_base))
+coords <- as.matrix(data_base[, c("lon", "lat")])
+res_sp <- SpatialPointsDataFrame(coords = coords, data = res_df)
+
+# Estimate and fit variogram model
+vmodel <- gstat::variogram(residuals ~ 1, res_sp)
+v.fit <- fit.variogram(vmodel, vgm(c("Exp")), fit.method = 7, fit.kappa = TRUE)
+
+# Extract covariance parameters
+nugget_sill <- v.fit$psill[v.fit$model == "Nug"]
+sill <- v.fit$psill[v.fit$model != "Nug"]
+range <- v.fit$range[v.fit$model != "Nug"]
+```
+
+We then simulate spatially correlated responses using the fitted covariance structure.
+
+```{r define-simulation-function}
+# Generate one simulated dataset under the fitted model
+simulate_real_data <- function(i, data_used, beta_hat, coord_mat, nugget, sill, range) {
+  n <- nrow(coord_mat)
+  
+  # Pairwise distance matrix
+  dist_mat <- fields::rdist(coord_mat, coord_mat)
+  
+  # Covariance matrix (exponential model)
+  sigma <- nugget * diag(n) + sill * exp(-dist_mat / range)
+  sigma <- sigma + diag(1e-8, n)  # numerical stabilization
+  
+  # Simulate spatial error
+  estoc <- as.numeric(MASS::mvrnorm(1, mu = rep(0, n), Sigma = sigma))
+  
+  # Construct response
+  y_sim <- beta_hat[1] +
+    beta_hat[2] * data_used$elevation +
+    beta_hat[3] * data_used$southness +
+    beta_hat[4] * data_used$slope +
+    estoc
+  
+  data.frame(
+    ndvi = y_sim,
+    elevation = data_used$elevation,
+    southness = data_used$southness,
+    slope = data_used$slope,
+    lon = data_used$lon,
+    lon_0 = match(data_used$lon, sort(unique(data_used$lon))) - 1,
+    lat = data_used$lat,
+    lat_0 = match(data_used$lat, sort(unique(data_used$lat))) - 1,
+    error = estoc,
+    sim = i
+  )
+}
+```
+
+Bootstrap samples are obtained by repeatedly simulating from this model.
+
+```{r generate-bootstrap-samples}
+# Number of simulations
+n_sims <- 499
+
+# Generate bootstrap datasets
+# sims_list <- lapply(
+#   seq_len(n_sims),
+#   simulate_real_data,
+#   data_used = data_base,
+#   beta_hat = hat_beta,
+#   coord_mat = coords,
+#   nugget = nugget_sill,
+#   sill = sill,
+#   range = range
+# )
+
+
+simdata_path <- file.path(base_dir, "data/simulated_bootstrap_copies_real_data.csv")
+all_data <- read_csv(simdata_path, show_col_types = FALSE)
+
+```
+
+To define candidate buffer sizes, we estimate spatial autocorrelation (SAC) across lags.
+
+```{r define-sac-functions}
+# Compute empirical vertical SAC for a given dataset
+Nrow<- length(unique(all_data$lon))
+Ncol<- length(unique(all_data$lat))
+
+correl <- function(all_data, lags) {
+  X=matrix(0, nrow=Nrow, ncol=Ncol)
+  
+  sorted_lat <- sort(unique(all_data$lat))
+  sorted_lon <- sort(unique(all_data$lon))
+  
+  for (i in 1:Nrow) {
+    for (j in 1:Ncol) {
+      X[i, j] <- all_data$residuals[
+        all_data$lon == sorted_lon[i] & all_data$lat == sorted_lat[j]
+      ]
+    }
+  }
+  
+  n <- nrow(X)
+  m <- ncol(X)
+  mu <- mean(X)
+  var <- sum(X * X) / (n * m) - mu^2
+  
+  Y <- X - mu
+  cor_vertical <- matrix(0, nrow = length(lags), ncol = 1)
+  
+  # Compute lagged correlations
+  for (k in lags) {
+    Yp <- Y[1:(n - k), ]
+    Yij <- Y[(k + 1):n, ]
+    cov <- sum(Yij * Yp) / ((n - k) * m)
+    cor_vertical[k, 1] <- cov / var
+  }
+  
+  tibble(lags = lags, sac_vertical = cor_vertical)
+}
+
+# Extract residuals from refitted model
+get_residuals_real <- function(data_used) {
+  ols <- lm(ndvi ~ elevation + southness + slope, data = data_used)
+  data.frame(residuals = residuals(ols), lon = data_used$lon, lat = data_used$lat)
+}
+```
+
+We average SAC across simulations and select a buffer set centered around the lag where SAC is closest to 0.1.
+
+```{r compute-buffer-candidates}
+# SAC target and window width
+target_sac <- 0.1
+window_left <- 3
+window_right <- 3
+
+# Define lag range
+x_vals <- sort(unique(data_base$lon))
+y_vals <- sort(unique(data_base$lat))
+max_lag <- min(20, length(x_vals) - 1, length(y_vals) - 1)
+lags <- seq(1, max_lag)
+
+# Split loaded simulations instead of using sims_list
+sims_list <- split(all_data, all_data$sim)
+
+residuals_list <- lapply(sims_list, get_residuals_real)
+cor_list <- lapply(residuals_list, correl, lags = lags)
+
+sac_summary <- bind_rows(cor_list, .id = "sim_id") %>%
+  group_by(lags) %>%
+  summarize(mean_sac_vertical = mean(sac_vertical, na.rm = TRUE), .groups = "drop") %>%
+  mutate(sac_0_1 = abs(mean_sac_vertical - target_sac))
+
+# Select central buffer
+h_idx <- which.min(sac_summary$sac_0_1[1:10])
+h_sac <- sac_summary$lags[h_idx]
+
+# Define candidate buffer set
+left_idx <- max(1, h_idx - window_left)
+right_idx <- min(nrow(sac_summary), h_idx + window_right)
+buffer_list <- sac_summary$lags[left_idx:right_idx]
+
+
+# Plot SAC 0.1 buffer 
+ggplot(sac_summary)+
+  geom_line( aes(x=lags, y=mean_sac_vertical), color="black", size=1)+
+  geom_vline(aes(xintercept= h_sac ,color='Lag with SAC closest to 0.1'), size=1) +
+  scale_y_continuous(limits = c(-0.1,1))+
+  xlab("h")+
+  ylab("Average vertical SAC")+
+  theme_minimal()+
+  theme(legend.title = element_blank())+
+  ggtitle(" ")
+```
+
+## Bootstrap risk aggregation
+
+For each candidate buffer \(h\), we compare the SLOO estimate with the ideal prediction
+risk and aggregate the squared difference across simulations:
+\[
+SS(h) = \mathbb{E}\left[(\widehat{L}_{\mathrm{SLOO}}(h) - L_{\mathrm{ideal}})^2\right].
+\]
+The bootstrap-optimal buffer is the value of \(h\) that minimizes \(SS(h)\).
+
+```{r load-bootstrap-results}
+
+mse_path  <- file.path(base_dir, "Results/bootstrap/Results_MSE_bootstrap_real_data_SLOO.csv")
+meta_path <- file.path(base_dir, "Results/bootstrap/run_metadata_real_data.csv")
+
+
+if (!file.exists(mse_path) || !file.exists(meta_path)) {
+  stop(
+    paste0(
+      "Bootstrap result files were not found. Run the bootstrap script first or update ",
+      "the paths in this report."
+    )
+  )
+}
+
+mse_wide <- read_csv(mse_path, show_col_types = FALSE)
+meta <- read_csv(meta_path, show_col_types = FALSE)
+
+mse_long <- mse_wide %>%
+  pivot_longer(
+    cols = starts_with("MSE.LOO."),
+    names_to = "buffer",
+    values_to = "MSE.LOO"
+  ) %>%
+  mutate(
+    buffer = stringr::str_replace_all(buffer, "MSE.LOO.", ""),
+    buffer = as.numeric(buffer),
+    SQ_diff = (MSE.LOO - mse.ideal)^2
+  ) %>%
+  group_by(buffer) %>%
+  summarize(SS = mean(SQ_diff, na.rm = TRUE), .groups = "drop") %>%
+  mutate(minSS = min(SS, na.rm = TRUE))
+
+optBuffer <- mse_long$buffer[which.min(mse_long$SS)]
+h_sac <- meta$h_sac_cells[1]
+SS_sac <- mse_long$SS[which.min(abs(mse_long$buffer - h_sac))]
+
+points_df <- data.frame(
+  x = c(optBuffer, h_sac),
+  y = c(min(mse_long$SS), SS_sac),
+  type = c("Optimal buffer", "SAC buffer")
+)
+
+list(
+  optimal_buffer = optBuffer,
+  sac_buffer = h_sac,
+  min_ss = min(mse_long$SS)
+)
+```
+
+## Risk curve and selected buffers
+
+The black curve shows the bootstrap criterion \(SS(h)\). The red point marks the
+bootstrap-optimal buffer, while the blue point marks the SAC-based buffer corresponding to
+correlation closest to 0.1.
+
+```{r plot-bootstrap-risk, fig.width=6, fig.height=5}
+p1 <- ggplot(mse_long, aes(x = buffer, y = SS)) +
+  geom_line(color = "black", linewidth = 1) +
+  geom_point(
+    data = points_df,
+    aes(x = x, y = y, color = type),
+    size = 2
+  ) +
+  theme_minimal() +
+  theme(legend.title = element_blank()) +
+  labs(
+    x = "h",
+    y = expression(widehat(L[h]))
+  ) +
+  scale_color_manual(
+    values = c(
+      "Optimal buffer" = "red",
+      "SAC buffer" = "darkblue"
+    ),
+    labels = c(
+      "Optimal buffer" = expression(h[bootstrap]^"*"),
+      "SAC buffer" = expression(h[0.1]^"*")
+    )
+  )
+
+p1
+```
+
+
