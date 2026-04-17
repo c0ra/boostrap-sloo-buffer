@@ -1,8 +1,10 @@
 ---
 title: "Determination of Buffer for SLOO: Real Data"
 author: "Cristina Olimpia Chavez Chong"
-date: "2026-03-24"
-output: html_document
+date: "2026-04-17"
+output:
+  bookdown::html_document2:
+    number_sections: false
 ---
 
 ```{r setup, include=FALSE}
@@ -11,21 +13,20 @@ knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
 
 ## Overview
 
-This report analyzes the real-data NDVI example using a linear model with covariates
-`elevation`, `southness`, and `slope`. The goal is to assess residual spatial dependence
-and then study buffer selection for spatial leave-one-out (SLOO) cross-validation using a
-bootstrap procedure. The workflow is:
+This report analyzes the real-data NDVI example using a linear model with covariates `elevation`, `southness`, and `slope`. As shown in the preliminary analysis (see *real-data.Rmd*), the covariates are not strongly correlated with each other, so no major multicollinearity issues are expected. However, the residuals exhibit spatial autocorrelation, as shown in the residual diagnostics reported in *real-data.Rmd*, indicating that the independence assumption is not fully satisfied.
 
-1. fit the baseline OLS model,
-2. define a candidate set of buffer sizes using the SAC = 0.1 criterion,
-3. run the bootstrap + SLOO procedure,
-4. aggregate the bootstrap risk estimates across candidate buffers
+The goal is to account for this residual spatial dependence by selecting an appropriate buffer size for spatial leave-one-out (SLOO) cross-validation using a bootstrap procedure. The workflow is as follows:
+
+1. Fit the baseline OLS model  
+2. Define a candidate set of buffer sizes based on the SAC = 0.1 criterion  
+3. Run the bootstrap + SLOO procedure  
+4. Aggregate the bootstrap risk estimates across candidate buffers
 
 
 ```{r packages}
 required_pkgs <- c(
   "dplyr", "ggplot2", "spdep", "readr", "tidyr", "stringr",
-  "sp", "gstat", "fields", "MASS"
+  "sp", "gstat", "fields", "MASS", "here"
 )
 missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing_pkgs) > 0) {
@@ -43,9 +44,11 @@ invisible(lapply(required_pkgs, library, character.only = TRUE))
 
 
 ```{r load-data}
-base_dir <- "C:/Users/crist/OneDrive/Documents/Nuevas_simulaciones"
-realdata_path <- file.path(base_dir, "data/df_final.csv")
+library(here)
+
+realdata_path <- here("data", "df_final.csv")
 df_final <- read_csv(realdata_path, show_col_types = FALSE)
+
 ```
 
 ## OLS model
@@ -64,9 +67,9 @@ summary(model)
 
 ## Bootstrap data-generating mechanism
 
-We first estimate the regression model and the spatial dependence structure from the data.
+We first estimate the regression model and the spatial dependence structure from the data.The empirical variogram of the residuals shows a clear spatial structure, and the exponential variogram provides an adequate fit (Figure \@ref(fig:fit-ols-variogram)).
 
-```{r fit-ols-variogram}
+```{r fit-ols-variogram, fig.cap="Empirical variogram of the OLS residuals together with the fitted exponential variogram model."}
 # Construct analysis dataset
 data_base <- df_final %>%
   dplyr::select(lon, lat, ndvi, elevation, southness, slope) %>%
@@ -84,6 +87,13 @@ res_sp <- SpatialPointsDataFrame(coords = coords, data = res_df)
 # Estimate and fit variogram model
 vmodel <- gstat::variogram(residuals ~ 1, res_sp)
 v.fit <- fit.variogram(vmodel, vgm(c("Exp")), fit.method = 7, fit.kappa = TRUE)
+
+plot(
+  vmodel, v.fit,
+  main = "Empirical variogram of residuals with fitted model",
+  xlab = "Distance",
+  ylab = "Semivariance"
+)
 
 # Extract covariance parameters
 nugget_sill <- v.fit$psill[v.fit$model == "Nug"]
@@ -148,13 +158,12 @@ n_sims <- 499
 #   range = range
 # )
 
-
-simdata_path <- file.path(base_dir, "data/simulated_bootstrap_copies_real_data.csv")
+simdata_path <- here( "data", "simulated_bootstrap_copies_real_data.csv")
 all_data <- read_csv(simdata_path, show_col_types = FALSE)
 
 ```
 
-To define candidate buffer sizes, we estimate spatial autocorrelation (SAC) across lags.
+To define candidate buffer sizes, we estimate spatial autocorrelation (SAC) across lags. The SAC in the vertical and horizontal directions shows very similar behavior across lags (Figure \@ref(fig:compute-buffer-candidates)), suggesting that the spatial dependence can be treated as approximately isotropic. Therefore, no directional effect needs to be accounted for when determining the buffer size, and a circular buffer can be used.
 
 ```{r define-sac-functions}
 # Compute empirical vertical SAC for a given dataset
@@ -169,29 +178,53 @@ correl <- function(all_data, lags) {
   
   for (i in 1:Nrow) {
     for (j in 1:Ncol) {
-      X[i, j] <- all_data$residuals[
-        all_data$lon == sorted_lon[i] & all_data$lat == sorted_lat[j]
-      ]
-    }
+      X[i,j]=all_data$residuals[all_data$lon==sorted_lon[i]  & all_data$lat==sorted_lat[j]]
+    } 
   }
-  
   n <- nrow(X)
   m <- ncol(X)
-  mu <- mean(X)
-  var <- sum(X * X) / (n * m) - mu^2
+  moy <- mean(X)
+  var <- sum(X * X) / (n*m) - moy * moy
   
-  Y <- X - mu
-  cor_vertical <- matrix(0, nrow = length(lags), ncol = 1)
   
-  # Compute lagged correlations
+  
+  n_lags <- length(lags)
+  Y <- X - moy
+  cor_vertical <- matrix(0, nrow = n_lags, ncol = 1)
+  cor_horizontal <- matrix(0, nrow = n_lags, ncol = 1)
+  cor_diagonal <- matrix(0, nrow = n_lags, ncol = 1)
+  
   for (k in lags) {
-    Yp <- Y[1:(n - k), ]
-    Yij <- Y[(k + 1):n, ]
-    cov <- sum(Yij * Yp) / ((n - k) * m)
-    cor_vertical[k, 1] <- cov / var
+    # correlations for vertical direction
+    Yp <- Y[1:(n-k), 1:m]
+    Yij <- Y[(k+1):n,1:m]
+    nb <- (n - k) * m
+    cov <- sum(Yij * Yp) / nb
+    cor_vertical[k,1] <- cov / var
   }
   
-  tibble(lags = lags, sac_vertical = cor_vertical)
+  for (k in lags) {
+    # correlations for horizontal direction
+    Yp <- Y[1:n, 1:(m-k)]
+    Yij <- Y[1:n,(k+1):m]
+    nb <- n  * (m -k)
+    cov <- sum(Yij * Yp) / nb
+    cor_horizontal[k,1] <- cov / var
+  }
+  
+  
+  for (k in lags) {
+    # correlations for diagonal direction
+    Yp <- Y[1:(n-k), 1:(m-k)]
+    Yij <- Y[(k+1):n,(k+1):m]
+    nb <- (n - k) * (m - k)
+    cov <- sum(Yij * Yp) / nb
+    cor_diagonal[k,1] <- cov / var
+  }
+  
+  
+  f <-tibble(lags=lags,sac_vertical=cor_vertical, sac_horizontal=cor_horizontal, sac_diagonal=cor_diagonal)
+  return(f)
 }
 
 # Extract residuals from refitted model
@@ -203,7 +236,7 @@ get_residuals_real <- function(data_used) {
 
 We average SAC across simulations and select a buffer set centered around the lag where SAC is closest to 0.1.
 
-```{r compute-buffer-candidates}
+```{r compute-buffer-candidates, fig.cap="Average spatial autocorrelation (SAC) across bootstrap simulations in the vertical and horizontal directions. The dashed horizontal line indicates SAC = 0.1, and the dashed vertical line indicates the lag where the vertical SAC is closest to 0.1."}
 # SAC target and window width
 target_sac <- 0.1
 window_left <- 3
@@ -223,35 +256,82 @@ cor_list <- lapply(residuals_list, correl, lags = lags)
 
 sac_summary <- bind_rows(cor_list, .id = "sim_id") %>%
   group_by(lags) %>%
-  summarize(mean_sac_vertical = mean(sac_vertical, na.rm = TRUE), .groups = "drop") %>%
+  summarize(mean_sac_vertical = mean(sac_vertical, na.rm = TRUE),
+            mean_sac_horizontal = mean(sac_horizontal, na.rm = TRUE),.groups = "drop") %>%
   mutate(sac_0_1 = abs(mean_sac_vertical - target_sac))
 
 # Select central buffer
-h_idx <- which.min(sac_summary$sac_0_1[1:10])
-h_sac <- sac_summary$lags[h_idx]
+h_sac <- sac_summary$lags[
+  which.min(abs(sac_summary$mean_sac_vertical - 0.1))
+]
 
 # Define candidate buffer set
-left_idx <- max(1, h_idx - window_left)
-right_idx <- min(nrow(sac_summary), h_idx + window_right)
+left_idx <- max(1, h_sac - window_left)
+right_idx <- min(nrow(sac_summary), h_sac + window_right)
 buffer_list <- sac_summary$lags[left_idx:right_idx]
 
 
 # Plot SAC 0.1 buffer 
-ggplot(sac_summary)+
-  geom_line( aes(x=lags, y=mean_sac_vertical), color="black", size=1)+
-  geom_vline(aes(xintercept= h_sac ,color='Lag with SAC closest to 0.1'), size=1) +
-  scale_y_continuous(limits = c(-0.1,1))+
-  xlab("h")+
-  ylab("Average vertical SAC")+
-  theme_minimal()+
-  theme(legend.title = element_blank())+
-  ggtitle(" ")
+
+
+sac_long <- sac_summary |>
+  pivot_longer(
+    cols = c(mean_sac_vertical, mean_sac_horizontal),
+    names_to = "direction",
+    values_to = "mean_sac"
+  ) |>
+  mutate(
+    direction = recode(direction,
+      mean_sac_vertical = "Vertical SAC",
+      mean_sac_horizontal = "Horizontal SAC"
+    )
+  )
+
+ggplot(sac_long, aes(x = lags, y = mean_sac, color = direction)) +
+  geom_line(linewidth = 1) +
+
+  # Reference line at SAC = 0.1
+  geom_hline(yintercept = 0.1, linetype = "dashed", color = "black", linewidth = 0.6) +
+
+  # Vertical line at h_sac
+  geom_vline(xintercept = h_sac, linetype = "dashed", color = "black", linewidth = 0.6) +
+
+  scale_color_manual(
+    values = c("Vertical SAC" = "black", "Horizontal SAC" = "grey50")
+  ) +
+
+  scale_y_continuous(
+    limits = c(-0.1, 1),
+    breaks = seq(0, 1, by = 0.2)
+  ) +
+
+  labs(
+    x = "Lag (h)",
+    y = "Average Spatial Autocorrelation (SAC)",
+    color = NULL,
+    caption = "Dashed horizontal line: SAC = 0.1. Dashed vertical line: lag where vertical SAC is closest to 0.1."
+  ) +
+
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "top",
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank()
+  ) +
+
+  # Annotation for vertical line
+  annotate(
+    "text",
+    x = h_sac,
+    y = 0.95,
+    label = paste0("Lag with SAC ≈ 0.1\n(h = ", h_sac, ")"),
+    hjust = -0.1,
+    size = 3
+  )
 ```
 
 ## Bootstrap risk aggregation
-
-For each candidate buffer \(h\), we compare the SLOO estimate with the ideal prediction
-risk and aggregate the squared difference across simulations:
+For computational reasons, we only use 50% of the available points for the SLOO procedure instead of the full dataset (1728 points). For each candidate buffer \(h\), we compare the SLOO (50%) estimate with the ideal prediction risk and aggregate the squared difference across simulations:
 \[
 SS(h) = \mathbb{E}\left[(\widehat{L}_{\mathrm{SLOO}}(h) - L_{\mathrm{ideal}})^2\right].
 \]
@@ -259,8 +339,8 @@ The bootstrap-optimal buffer is the value of \(h\) that minimizes \(SS(h)\).
 
 ```{r load-bootstrap-results}
 
-mse_path  <- file.path(base_dir, "Results/bootstrap/Results_MSE_bootstrap_real_data_SLOO.csv")
-meta_path <- file.path(base_dir, "Results/bootstrap/run_metadata_real_data.csv")
+mse_path  <- here("Results", "bootstrap", "Results_MSE_bootstrap_real_data_SLOO.csv")
+meta_path <- here("Results", "bootstrap", "run_metadata_real_data.csv")
 
 
 if (!file.exists(mse_path) || !file.exists(meta_path)) {
@@ -309,11 +389,9 @@ list(
 
 ## Risk curve and selected buffers
 
-The black curve shows the bootstrap criterion \(SS(h)\). The red point marks the
-bootstrap-optimal buffer, while the blue point marks the SAC-based buffer corresponding to
-correlation closest to 0.1.
+Figure \@ref(fig:plot-bootstrap-risk) shows the bootstrap criterion SS(h) as a function of the buffer size. The red point marks the bootstrap-optimal buffer, the blue point marks the SAC-based buffer corresponding to the lag where the average SAC is closest to 0.1.
 
-```{r plot-bootstrap-risk, fig.width=6, fig.height=5}
+```{r plot-bootstrap-risk, fig.width=6, fig.height=5, fig.cap="Bootstrap criterion SS(h) across candidate buffer sizes. The red point marks the bootstrap-optimal buffer and the blue point marks the SAC-based buffer."}
 p1 <- ggplot(mse_long, aes(x = buffer, y = SS)) +
   geom_line(color = "black", linewidth = 1) +
   geom_point(
