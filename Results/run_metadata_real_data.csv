@@ -1,2 +1,2 @@
-"n_sims","p_subsample","target_sac","h_sac_cells","runtime_minutes"
-499,0.5,0.1,6,22.2723727345467
+"n_sims","p_subsample","target_sac","h_sac_cells","covariance_model","fitted_variogram_model","runtime_minutes"
+499,0.5,0.1,7,"Sph","Sph",52.8221499482791

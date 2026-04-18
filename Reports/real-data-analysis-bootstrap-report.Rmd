@@ -1,7 +1,7 @@
 ---
 title: "Determination of Buffer for SLOO: Real Data"
 author: "Cristina Olimpia Chavez Chong"
-date: "2026-04-17"
+date: "2026-04-18"
 output:
   bookdown::html_document2:
     number_sections: false
@@ -62,113 +62,12 @@ We first fit the baseline linear model
 model <- lm(ndvi ~ elevation + southness + slope, data = df_final)
 summary(model)
 ```
-
-
-
-## Bootstrap data-generating mechanism
-
-We first estimate the regression model and the spatial dependence structure from the data.The empirical variogram of the residuals shows a clear spatial structure, and the exponential variogram provides an adequate fit (Figure \@ref(fig:fit-ols-variogram)).
-
-```{r fit-ols-variogram, fig.cap="Empirical variogram of the OLS residuals together with the fitted exponential variogram model."}
-# Construct analysis dataset
-data_base <- df_final %>%
-  dplyr::select(lon, lat, ndvi, elevation, southness, slope) %>%
-  mutate(id = row_number())
-
-# Fit baseline linear model
-model_base <- lm(ndvi ~ elevation + southness + slope, data = data_base)
-hat_beta <- coef(model_base)
-
-# Build spatial object of residuals
-res_df <- data.frame(residuals = residuals(model_base))
-coords <- as.matrix(data_base[, c("lon", "lat")])
-res_sp <- SpatialPointsDataFrame(coords = coords, data = res_df)
-
-# Estimate and fit variogram model
-vmodel <- gstat::variogram(residuals ~ 1, res_sp)
-v.fit <- fit.variogram(vmodel, vgm(c("Exp")), fit.method = 7, fit.kappa = TRUE)
-
-plot(
-  vmodel, v.fit,
-  main = "Empirical variogram of residuals with fitted model",
-  xlab = "Distance",
-  ylab = "Semivariance"
-)
-
-# Extract covariance parameters
-nugget_sill <- v.fit$psill[v.fit$model == "Nug"]
-sill <- v.fit$psill[v.fit$model != "Nug"]
-range <- v.fit$range[v.fit$model != "Nug"]
-```
-
-We then simulate spatially correlated responses using the fitted covariance structure.
-
-```{r define-simulation-function}
-# Generate one simulated dataset under the fitted model
-simulate_real_data <- function(i, data_used, beta_hat, coord_mat, nugget, sill, range) {
-  n <- nrow(coord_mat)
-  
-  # Pairwise distance matrix
-  dist_mat <- fields::rdist(coord_mat, coord_mat)
-  
-  # Covariance matrix (exponential model)
-  sigma <- nugget * diag(n) + sill * exp(-dist_mat / range)
-  sigma <- sigma + diag(1e-8, n)  # numerical stabilization
-  
-  # Simulate spatial error
-  estoc <- as.numeric(MASS::mvrnorm(1, mu = rep(0, n), Sigma = sigma))
-  
-  # Construct response
-  y_sim <- beta_hat[1] +
-    beta_hat[2] * data_used$elevation +
-    beta_hat[3] * data_used$southness +
-    beta_hat[4] * data_used$slope +
-    estoc
-  
-  data.frame(
-    ndvi = y_sim,
-    elevation = data_used$elevation,
-    southness = data_used$southness,
-    slope = data_used$slope,
-    lon = data_used$lon,
-    lon_0 = match(data_used$lon, sort(unique(data_used$lon))) - 1,
-    lat = data_used$lat,
-    lat_0 = match(data_used$lat, sort(unique(data_used$lat))) - 1,
-    error = estoc,
-    sim = i
-  )
-}
-```
-
-Bootstrap samples are obtained by repeatedly simulating from this model.
-
-```{r generate-bootstrap-samples}
-# Number of simulations
-n_sims <- 499
-
-# Generate bootstrap datasets
-# sims_list <- lapply(
-#   seq_len(n_sims),
-#   simulate_real_data,
-#   data_used = data_base,
-#   beta_hat = hat_beta,
-#   coord_mat = coords,
-#   nugget = nugget_sill,
-#   sill = sill,
-#   range = range
-# )
-
-simdata_path <- here( "data", "simulated_bootstrap_copies_real_data.csv")
-all_data <- read_csv(simdata_path, show_col_types = FALSE)
-
-```
-
 To define candidate buffer sizes, we estimate spatial autocorrelation (SAC) across lags. The SAC in the vertical and horizontal directions shows very similar behavior across lags (Figure \@ref(fig:compute-buffer-candidates)), suggesting that the spatial dependence can be treated as approximately isotropic. Therefore, no directional effect needs to be accounted for when determining the buffer size, and a circular buffer can be used.
 
 ```{r define-sac-functions}
 # Compute empirical vertical SAC for a given dataset
-Nrow<- length(unique(all_data$lon))
-Ncol<- length(unique(all_data$lat))
+Nrow<- length(unique(df_final$lon))
+Ncol<- length(unique(df_final$lat))
 
 correl <- function(all_data, lags) {
   X=matrix(0, nrow=Nrow, ncol=Ncol)
@@ -234,25 +133,24 @@ get_residuals_real <- function(data_used) {
 }
 ```
 
-We average SAC across simulations and select a buffer set centered around the lag where SAC is closest to 0.1.
+We compute SAC on the residuals and select a buffer set centered around the lag where SAC is closest to 0.1, here we use a large interval to better show the behavior of the method
 
-```{r compute-buffer-candidates, fig.cap="Average spatial autocorrelation (SAC) across bootstrap simulations in the vertical and horizontal directions. The dashed horizontal line indicates SAC = 0.1, and the dashed vertical line indicates the lag where the vertical SAC is closest to 0.1."}
+```{r compute-buffer-candidates, fig.cap="Average spatial autocorrelation (SAC) in the vertical and horizontal directions. The dashed horizontal line indicates SAC = 0.1, and the dashed vertical line indicates the lag where the vertical SAC is closest to 0.1."}
 # SAC target and window width
 target_sac <- 0.1
-window_left <- 3
-window_right <- 3
+window_left <- 7
+window_right <- 7
 
 # Define lag range
-x_vals <- sort(unique(data_base$lon))
-y_vals <- sort(unique(data_base$lat))
+x_vals <- sort(unique(df_final$lon))
+y_vals <- sort(unique(df_final$lat))
 max_lag <- min(20, length(x_vals) - 1, length(y_vals) - 1)
 lags <- seq(1, max_lag)
 
-# Split loaded simulations instead of using sims_list
-sims_list <- split(all_data, all_data$sim)
 
-residuals_list <- lapply(sims_list, get_residuals_real)
-cor_list <- lapply(residuals_list, correl, lags = lags)
+
+residuals_list <- get_residuals_real(df_final)
+cor_list <-  correl(df_final, lags = lags)
 
 sac_summary <- bind_rows(cor_list, .id = "sim_id") %>%
   group_by(lags) %>%
@@ -329,6 +227,169 @@ ggplot(sac_long, aes(x = lags, y = mean_sac, color = direction)) +
     size = 3
   )
 ```
+
+
+## Bootstrap data-generating mechanism
+
+We first estimate the regression model and the spatial dependence structure from the data.The empirical variogram of the residuals shows a clear spatial structure, and the exponential variogram provides an adequate fit (Figure \@ref(fig:fit-ols-variogram)).
+
+```{r fit-ols-variogram, fig.cap="Empirical variogram of the OLS residuals together with the fitted exponential variogram model."}
+# Construct analysis dataset
+data_base <- df_final %>%
+  dplyr::select(lon, lat, ndvi, elevation, southness, slope) %>%
+  mutate(id = row_number())
+
+# Fit baseline linear model
+model_base <- lm(ndvi ~ elevation + southness + slope, data = data_base)
+hat_beta <- coef(model_base)
+
+# Build spatial object of residuals
+res_df <- data.frame(residuals = residuals(model_base))
+coords <- as.matrix(data_base[, c("lon", "lat")])
+res_sp <- SpatialPointsDataFrame(coords = coords, data = res_df)
+
+# Estimate and fit variogram model
+vmodel <- gstat::variogram(residuals ~ 1, res_sp)
+
+v.fit.sph <- fit.variogram(vmodel, vgm("Sph"), fit.method = 7, fit.kappa = TRUE)
+v.fit.exp <- fit.variogram(vmodel, vgm("Exp"), fit.method = 7, fit.kappa = TRUE)
+
+
+sph_line <- variogramLine(v.fit.sph, maxdist = max(vmodel$dist))
+exp_line <- variogramLine(v.fit.exp, maxdist = max(vmodel$dist))
+
+plot(
+  vmodel$dist, vmodel$gamma,
+  pch = 16,
+  xlab = "Distance",
+  ylab = "Semivariance",
+  main = "Empirical variogram with fitted models"
+)
+
+lines(sph_line$dist, sph_line$gamma, col = "black", lwd = 2)
+lines(exp_line$dist, exp_line$gamma, col = "red", lwd = 2)
+
+legend(
+  "bottomright",
+  legend = c("Empirical", "Spherical", "Exponential"),
+  col = c("black", "black", "red"),
+  pch = c(16, NA, NA),
+  lty = c(NA, 1, 1),
+  lwd = c(NA, 2, 2),
+  bty = "n"
+)
+
+# Extract covariance parameters
+nugget_sill <- v.fit.sph$psill[v.fit.sph$model == "Nug"]
+sill <- v.fit.sph$psill[v.fit.sph$model != "Nug"]
+range <- v.fit.sph$range[v.fit.sph$model != "Nug"]
+```
+
+We then simulate spatially correlated responses using the fitted covariance structure.
+
+```{r define-simulation-function}
+
+make_covariance_matrix <- function(dist_mat, nugget, sill, range, 
+                                   model = c("Exp", "Sph", "Gau"),
+                                   eps = 1e-8) {
+  model <- match.arg(model)
+  
+  # Correlation function
+  cor_mat <- switch(
+    model,
+    
+    # Exponential
+    Exp = exp(-dist_mat / range),
+    
+    # Spherical
+    Sph = {
+      u <- dist_mat / range
+      ifelse(dist_mat < range,
+             1 - 1.5 * u + 0.5 * u^3,
+             0)
+    },
+    
+    # Gaussian
+    Gau = exp(-(dist_mat / range)^2)
+  )
+  
+  # Covariance matrix
+  sigma <- nugget * diag(nrow(dist_mat)) + sill * cor_mat
+  
+  # Numerical stabilization
+  sigma <- sigma + diag(eps, nrow(dist_mat))
+  
+  return(sigma)
+}
+
+# Generate one simulated dataset under the fitted model
+simulate_real_data <- function(i, data_used, beta_hat, coord_mat,
+                               nugget, sill, range,
+                               cov_model = c("Exp", "Sph", "Gau")) {
+  
+  cov_model <- match.arg(cov_model)
+  n <- nrow(coord_mat)
+  
+  # Pairwise distance matrix
+  dist_mat <- fields::rdist(coord_mat, coord_mat)
+  
+  # Covariance matrix
+  sigma <- make_covariance_matrix(
+    dist_mat = dist_mat,
+    nugget = nugget,
+    sill = sill,
+    range = range,
+    model = cov_model
+  )
+  
+  # Simulate spatial error
+  estoc <- as.numeric(MASS::mvrnorm(1, mu = rep(0, n), Sigma = sigma))
+  
+  # Construct response
+  y_sim <- beta_hat[1] +
+    beta_hat[2] * data_used$elevation +
+    beta_hat[3] * data_used$southness +
+    beta_hat[4] * data_used$slope +
+    estoc
+  
+  data.frame(
+    ndvi = y_sim,
+    elevation = data_used$elevation,
+    southness = data_used$southness,
+    slope = data_used$slope,
+    lon = data_used$lon,
+    lon_0 = match(data_used$lon, sort(unique(data_used$lon))) - 1,
+    lat = data_used$lat,
+    lat_0 = match(data_used$lat, sort(unique(data_used$lat))) - 1,
+    error = estoc,
+    sim = i
+  )
+}
+```
+
+Bootstrap samples are obtained by repeatedly simulating from this model.
+
+```{r generate-bootstrap-samples}
+# Number of simulations
+n_sims <- 499
+
+# sims_list <- lapply(
+#   seq_len(n_sims),
+#   simulate_real_data,
+#   data_used = data_base,
+#   beta_hat = hat_beta,
+#   coord_mat = coords,
+#   nugget = nugget_sill,
+#   sill = sill,
+#   range = range,
+#   cov_model = "Sph"   
+# )
+
+simdata_path <- here( "data", "simulated_bootstrap_copies_real_data.csv")
+all_data <- read_csv(simdata_path, show_col_types = FALSE)
+
+```
+
 
 ## Bootstrap risk aggregation
 For computational reasons, we only use 50% of the available points for the SLOO procedure instead of the full dataset (1728 points). For each candidate buffer \(h\), we compare the SLOO (50%) estimate with the ideal prediction risk and aggregate the squared difference across simulations:
