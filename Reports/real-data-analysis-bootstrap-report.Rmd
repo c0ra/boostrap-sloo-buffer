@@ -41,7 +41,7 @@ invisible(lapply(required_pkgs, library, character.only = TRUE))
 ```
 
 ## Data
-
+The real-data NDVI dataset used in this analysis was constructed using the workflow available in the GitHub repository: \url{https://github.com/Hardouin-C/NDVI}.
 
 ```{r load-data}
 library(here)
@@ -62,7 +62,9 @@ We first fit the baseline linear model
 model <- lm(ndvi ~ elevation + southness + slope, data = df_final)
 summary(model)
 ```
-To define candidate buffer sizes, we estimate spatial autocorrelation (SAC) across lags. The SAC in the vertical and horizontal directions shows very similar behavior across lags (Figure \@ref(fig:compute-buffer-candidates)), suggesting that the spatial dependence can be treated as approximately isotropic. Therefore, no directional effect needs to be accounted for when determining the buffer size, and a circular buffer can be used.
+## Spatial autocorrelation of the residuals
+
+To define candidate buffer sizes, we estimate spatial autocorrelation (SAC) across lags using the residuals of the OLS model fitted on the original dataset. The SAC in the vertical and horizontal directions shows very similar behavior across lags, suggesting that the spatial dependence can be treated as approximately isotropic. Therefore, no directional effect needs to be accounted for when determining the buffer size, and a circular buffer can be used. Since we do not observe substantial differences between the two directions, we use the vertical SAC to define \(h_{0.1}\), the lag at which SAC is closest to 0.1.
 
 ```{r define-sac-functions}
 # Compute empirical vertical SAC for a given dataset
@@ -91,7 +93,7 @@ correl <- function(all_data, lags) {
   Y <- X - moy
   cor_vertical <- matrix(0, nrow = n_lags, ncol = 1)
   cor_horizontal <- matrix(0, nrow = n_lags, ncol = 1)
-  cor_diagonal <- matrix(0, nrow = n_lags, ncol = 1)
+
   
   for (k in lags) {
     # correlations for vertical direction
@@ -110,32 +112,20 @@ correl <- function(all_data, lags) {
     cov <- sum(Yij * Yp) / nb
     cor_horizontal[k,1] <- cov / var
   }
+
   
   
-  for (k in lags) {
-    # correlations for diagonal direction
-    Yp <- Y[1:(n-k), 1:(m-k)]
-    Yij <- Y[(k+1):n,(k+1):m]
-    nb <- (n - k) * (m - k)
-    cov <- sum(Yij * Yp) / nb
-    cor_diagonal[k,1] <- cov / var
-  }
-  
-  
-  f <-tibble(lags=lags,sac_vertical=cor_vertical, sac_horizontal=cor_horizontal, sac_diagonal=cor_diagonal)
+  f <-tibble(lags=lags,sac_vertical=cor_vertical, sac_horizontal=cor_horizontal)
   return(f)
 }
-
-# Extract residuals from refitted model
-get_residuals_real <- function(data_used) {
-  ols <- lm(ndvi ~ elevation + southness + slope, data = data_used)
-  data.frame(residuals = residuals(ols), lon = data_used$lon, lat = data_used$lat)
-}
 ```
+
 
 We compute SAC on the residuals and select a buffer set centered around the lag where SAC is closest to 0.1, here we use a large interval to better show the behavior of the method
 
 ```{r compute-buffer-candidates, fig.cap="Average spatial autocorrelation (SAC) in the vertical and horizontal directions. The dashed horizontal line indicates SAC = 0.1, and the dashed vertical line indicates the lag where the vertical SAC is closest to 0.1."}
+### Compute SAC and candidate buffers
+
 # SAC target and window width
 target_sac <- 0.1
 window_left <- 7
@@ -147,31 +137,38 @@ y_vals <- sort(unique(df_final$lat))
 max_lag <- min(20, length(x_vals) - 1, length(y_vals) - 1)
 lags <- seq(1, max_lag)
 
+# Compute residuals from OLS
+ols <- lm(ndvi ~ elevation + southness + slope, data = df_final)
+residuals_df <- data.frame(
+  residuals = residuals(ols),
+  lon = df_final$lon,
+  lat = df_final$lat
+)
 
+# Compute SAC
+cor_list <- correl(residuals_df, lags = lags)
 
-residuals_list <- get_residuals_real(df_final)
-cor_list <-  correl(df_final, lags = lags)
-
-sac_summary <- bind_rows(cor_list, .id = "sim_id") %>%
+sac_summary <- cor_list %>%
   group_by(lags) %>%
-  summarize(mean_sac_vertical = mean(sac_vertical, na.rm = TRUE),
-            mean_sac_horizontal = mean(sac_horizontal, na.rm = TRUE),.groups = "drop") %>%
+  summarize(
+    mean_sac_vertical = mean(sac_vertical, na.rm = TRUE),
+    mean_sac_horizontal = mean(sac_horizontal, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
   mutate(sac_0_1 = abs(mean_sac_vertical - target_sac))
 
-# Select central buffer
-h_sac <- sac_summary$lags[
-  which.min(abs(sac_summary$mean_sac_vertical - 0.1))
+# Select h_0.1
+h_0_1 <- sac_summary$lags[
+  which.min(abs(sac_summary$mean_sac_vertical - target_sac))
 ]
 
-# Define candidate buffer set
-left_idx <- max(1, h_sac - window_left)
-right_idx <- min(nrow(sac_summary), h_sac + window_right)
+# Candidate buffers
+left_idx <- max(1, h_0_1 - window_left)
+right_idx <- min(nrow(sac_summary), h_0_1 + window_right)
 buffer_list <- sac_summary$lags[left_idx:right_idx]
 
 
 # Plot SAC 0.1 buffer 
-
-
 sac_long <- sac_summary |>
   pivot_longer(
     cols = c(mean_sac_vertical, mean_sac_horizontal),
@@ -191,8 +188,8 @@ ggplot(sac_long, aes(x = lags, y = mean_sac, color = direction)) +
   # Reference line at SAC = 0.1
   geom_hline(yintercept = 0.1, linetype = "dashed", color = "black", linewidth = 0.6) +
 
-  # Vertical line at h_sac
-  geom_vline(xintercept = h_sac, linetype = "dashed", color = "black", linewidth = 0.6) +
+  # Vertical line at h_0_1
+  geom_vline(xintercept = h_0_1, linetype = "dashed", color = "black", linewidth = 0.6) +
 
   scale_color_manual(
     values = c("Vertical SAC" = "black", "Horizontal SAC" = "grey50")
@@ -220,18 +217,17 @@ ggplot(sac_long, aes(x = lags, y = mean_sac, color = direction)) +
   # Annotation for vertical line
   annotate(
     "text",
-    x = h_sac,
+    x = h_0_1,
     y = 0.95,
-    label = paste0("Lag with SAC ≈ 0.1\n(h = ", h_sac, ")"),
+    label = paste0("Lag with SAC ≈ 0.1\n(h = ", h_0_1, ")"),
     hjust = -0.1,
     size = 3
   )
 ```
 
 
-## Bootstrap data-generating mechanism
-
-We first estimate the regression model and the spatial dependence structure from the data.The empirical variogram of the residuals shows a clear spatial structure, and the exponential variogram provides an adequate fit (Figure \@ref(fig:fit-ols-variogram)).
+## Fitting the residuals' variogram
+We next estimate the residual variogram in order to define the covariance structure used for the parametric bootstrap. The empirical variogram of the residuals shows a clear spatial structure. We fitted spherical, exponential, and Gaussian variogram models, and the spherical model provided the best fit among the three according to the visual comparison and the fitting criterion (Figure \@ref(fig:fit-ols-variogram)).
 
 ```{r fit-ols-variogram, fig.cap="Empirical variogram of the OLS residuals together with the fitted exponential variogram model."}
 # Construct analysis dataset
@@ -251,12 +247,25 @@ res_sp <- SpatialPointsDataFrame(coords = coords, data = res_df)
 # Estimate and fit variogram model
 vmodel <- gstat::variogram(residuals ~ 1, res_sp)
 
-v.fit.sph <- fit.variogram(vmodel, vgm("Sph"), fit.method = 7, fit.kappa = TRUE)
-v.fit.exp <- fit.variogram(vmodel, vgm("Exp"), fit.method = 7, fit.kappa = TRUE)
+v.fit.sph <- fit.variogram(vmodel, vgm("Sph"), fit.method = 7)
+v.fit.exp <- fit.variogram(vmodel, vgm("Exp"), fit.method = 7)
+v.fit.gau <- fit.variogram(vmodel, vgm("Gau"), fit.method = 7)
 
+# Compare fits
+fit_comp <- data.frame(
+  model = c("Spherical", "Exponential", "Gaussian"),
+  SSErr = c(
+    attr(v.fit.sph, "SSErr"),
+    attr(v.fit.exp, "SSErr"),
+    attr(v.fit.gau, "SSErr")
+  )
+)
+
+fit_comp
 
 sph_line <- variogramLine(v.fit.sph, maxdist = max(vmodel$dist))
 exp_line <- variogramLine(v.fit.exp, maxdist = max(vmodel$dist))
+gau_line <- variogramLine(v.fit.gau, maxdist = max(vmodel$dist))
 
 plot(
   vmodel$dist, vmodel$gamma,
@@ -268,14 +277,15 @@ plot(
 
 lines(sph_line$dist, sph_line$gamma, col = "black", lwd = 2)
 lines(exp_line$dist, exp_line$gamma, col = "red", lwd = 2)
+lines(gau_line$dist, gau_line$gamma, col = "grey", lwd = 2)
 
 legend(
   "bottomright",
-  legend = c("Empirical", "Spherical", "Exponential"),
-  col = c("black", "black", "red"),
-  pch = c(16, NA, NA),
-  lty = c(NA, 1, 1),
-  lwd = c(NA, 2, 2),
+  legend = c("Empirical", "Spherical", "Exponential", "Gaussian"),
+  col = c("black", "black", "red", "grey"),
+  pch = c(16, NA, NA, NA),
+  lty = c(NA, 1, 1, 1),
+  lwd = c(NA, 2, 2, 2),
   bty = "n"
 )
 
@@ -284,74 +294,53 @@ nugget_sill <- v.fit.sph$psill[v.fit.sph$model == "Nug"]
 sill <- v.fit.sph$psill[v.fit.sph$model != "Nug"]
 range <- v.fit.sph$range[v.fit.sph$model != "Nug"]
 ```
-
-We then simulate spatially correlated responses using the fitted covariance structure.
+## Bootstrap data generation
+We then simulate spatially correlated responses using the fitted covariance structure. The function `make_covariance_matrix()` is written in a general way to allow different parametric covariance models. In this application, however, the covariance model is not selected automatically inside the function: we first compare spherical, exponential, and Gaussian variogram fits, then choose the spherical model and use it to generate the bootstrap data.
 
 ```{r define-simulation-function}
 
-make_covariance_matrix <- function(dist_mat, nugget, sill, range, 
-                                   model = c("Exp", "Sph", "Gau"),
-                                   eps = 1e-8) {
-  model <- match.arg(model)
-  
-  # Correlation function
-  cor_mat <- switch(
-    model,
-    
-    # Exponential
-    Exp = exp(-dist_mat / range),
-    
-    # Spherical
-    Sph = {
-      u <- dist_mat / range
-      ifelse(dist_mat < range,
-             1 - 1.5 * u + 0.5 * u^3,
-             0)
-    },
-    
-    # Gaussian
-    Gau = exp(-(dist_mat / range)^2)
+### Define covariance and simulation functions
+
+make_covariance_matrix <- function(dist_mat, nugget, sill, range, eps = 1e-8) {
+
+  # Spherical covariance 
+  u <- dist_mat / range
+
+  cor_mat <- ifelse(
+    dist_mat < range,
+    1 - 1.5 * u + 0.5 * u^3,
+    0
   )
-  
-  # Covariance matrix
+
   sigma <- nugget * diag(nrow(dist_mat)) + sill * cor_mat
-  
-  # Numerical stabilization
   sigma <- sigma + diag(eps, nrow(dist_mat))
-  
+
   return(sigma)
 }
 
-# Generate one simulated dataset under the fitted model
-simulate_real_data <- function(i, data_used, beta_hat, coord_mat,
-                               nugget, sill, range,
-                               cov_model = c("Exp", "Sph", "Gau")) {
-  
-  cov_model <- match.arg(cov_model)
+# Generate one simulated data under the fitted model
+simulate_bootstrap_data <- function(i, data_used, beta_hat, coord_mat,
+                                    nugget, sill, range) {
+
   n <- nrow(coord_mat)
-  
-  # Pairwise distance matrix
+
   dist_mat <- fields::rdist(coord_mat, coord_mat)
-  
-  # Covariance matrix
+
   sigma <- make_covariance_matrix(
     dist_mat = dist_mat,
     nugget = nugget,
     sill = sill,
-    range = range,
-    model = cov_model
+    range = range
   )
-  
-  # Simulate spatial error
+
   estoc <- as.numeric(MASS::mvrnorm(1, mu = rep(0, n), Sigma = sigma))
-  
-  # Construct response
+
   y_sim <- beta_hat[1] +
     beta_hat[2] * data_used$elevation +
     beta_hat[3] * data_used$southness +
     beta_hat[4] * data_used$slope +
     estoc
-  
+
   data.frame(
     ndvi = y_sim,
     elevation = data_used$elevation,
@@ -390,13 +379,19 @@ all_data <- read_csv(simdata_path, show_col_types = FALSE)
 
 ```
 
-
 ## Bootstrap risk aggregation
-For computational reasons, we only use 50% of the available points for the SLOO procedure instead of the full dataset (1728 points). For each candidate buffer \(h\), we compare the SLOO (50%) estimate with the ideal prediction risk and aggregate the squared difference across simulations:
+
+For computational reasons, and as explained in the paper, we apply the SLOO procedure to a random subset corresponding to 50% of the available points, that is, \(p = 0.5\), rather than to the full dataset. This sample SLOO strategy provides a good approximation while substantially reducing the computational cost. 
+
+For each candidate buffer \(h\), we compare the bootstrap analogue of the SLOO risk, \(R_{n_p,h}^{\star(b)}\), with the bootstrap ideal risk, \(R_{n,I}^{\star(b)}\), and average the squared differences across bootstrap samples:
 \[
-SS(h) = \mathbb{E}\left[(\widehat{L}_{\mathrm{SLOO}}(h) - L_{\mathrm{ideal}})^2\right].
+L^\star_{B,n_p}(h)=\frac{1}{B}\sum_{b=1}^B \left(R_{n_p,h}^{\star(b)}-R_{n,I}^{\star(b)}\right)^2.
 \]
-The bootstrap-optimal buffer is the value of \(h\) that minimizes \(SS(h)\).
+The bootstrap-selected buffer is then
+\[
+h^\star_{I,p}=\arg\min_{h\in H} L^\star_{B,n_p}(h).
+\]
+
 
 ```{r load-bootstrap-results}
 
@@ -432,25 +427,24 @@ mse_long <- mse_wide %>%
   mutate(minSS = min(SS, na.rm = TRUE))
 
 optBuffer <- mse_long$buffer[which.min(mse_long$SS)]
-h_sac <- meta$h_sac_cells[1]
-SS_sac <- mse_long$SS[which.min(abs(mse_long$buffer - h_sac))]
+SS_sac <- mse_long$SS[which.min(abs(mse_long$buffer - h_0_1))]
 
 points_df <- data.frame(
-  x = c(optBuffer, h_sac),
+  x = c(optBuffer, h_0_1),
   y = c(min(mse_long$SS), SS_sac),
   type = c("Optimal buffer", "SAC buffer")
 )
 
 list(
   optimal_buffer = optBuffer,
-  sac_buffer = h_sac,
+  sac_buffer = h_0_1,
   min_ss = min(mse_long$SS)
 )
 ```
 
 ## Risk curve and selected buffers
 
-Figure \@ref(fig:plot-bootstrap-risk) shows the bootstrap criterion SS(h) as a function of the buffer size. The red point marks the bootstrap-optimal buffer, the blue point marks the SAC-based buffer corresponding to the lag where the average SAC is closest to 0.1.
+Figure \@ref(fig:plot-bootstrap-risk) shows the bootstrap criterion SS(h) as a function of the buffer size. The red point marks the bootstrap-optimal buffer, the blue point marks the SAC-based buffer corresponding to the lag where the average SAC is closest to 0.1. The SAC-0.1 method gives \(h_{0.1} =   `r h_0_1` \), while the bootstrap procedure gives \(h^\star_{I,p} = `r optBuffer` \). 
 
 ```{r plot-bootstrap-risk, fig.width=6, fig.height=5, fig.cap="Bootstrap criterion SS(h) across candidate buffer sizes. The red point marks the bootstrap-optimal buffer and the blue point marks the SAC-based buffer."}
 p1 <- ggplot(mse_long, aes(x = buffer, y = SS)) +
@@ -464,7 +458,7 @@ p1 <- ggplot(mse_long, aes(x = buffer, y = SS)) +
   theme(legend.title = element_blank()) +
   labs(
     x = "h",
-    y = expression(widehat(L[h]))
+    y = expression(L[B,n[p]]^"*"(h))
   ) +
   scale_color_manual(
     values = c(
