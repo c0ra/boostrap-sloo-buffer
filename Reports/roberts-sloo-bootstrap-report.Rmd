@@ -1,0 +1,535 @@
+---
+title: "Determination of Buffer for SLOO: Roberts Data"
+author: "Cristina Olimpia Chavez Chong"
+date: "2026-04-24"
+output:
+  bookdown::html_document2:
+    number_sections: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+## Overview
+
+This report reproduces the Roberts data application reported in the paper. The Roberts example consists of species--abundance landscapes generated on a \(50 \times 50\) lattice. It is used to illustrate the behavior of the SAC-0.1 heuristic and of the parametric bootstrap procedure under realistic constraints, including partial model misspecification.
+
+The fitted model uses the covariates `x.2`, `x.3`, `x.6`, `x.7`, `x.8`, `x.9`, and `x.10`, while the response is `y`. As in the paper, the results are summarized over the simulated Roberts landscapes, rather than for a single selected realization.
+
+The workflow is as follows:
+
+1. load the Roberts simulations and SLOO result files,  
+2. compute the residual spatial autocorrelation (SAC) over the simulated landscapes,  
+3. identify \(h_{0.1}\), the lag where the average horizontal SAC is closest to 0.1,  
+4. compute the ideal discrepancy criterion \(\mathcal{L}_{M,n}(h)\),  
+5. compare \(h_{0.1}\) with the ideal optimal buffer \(h_I\),  
+6. describe the parametric bootstrap data-generation and SLOO estimation steps,  
+7. summarize the bootstrap estimates \(h^{\star}_{I,p}\) obtained with \(B = 499\) and \(p = 0.5\).  
+
+### Load packages
+
+```{r packages}
+required_pkgs <- c(
+  "dplyr", "ggplot2", "readr", "tidyr", "stringr",
+  "reshape2", "ggpubr", "here", "knitr"
+)
+missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs) > 0) {
+  stop(
+    paste0(
+      "Missing packages: ", paste(missing_pkgs, collapse = ", "), "\n",
+      "Install them first."
+    )
+  )
+}
+invisible(lapply(required_pkgs, library, character.only = TRUE))
+```
+
+## Data generation
+
+In Roberts et al., both the explanatory variables and the response are generated on a \(50 \times 50\) lattice. The setup emulates species--abundance data driven by spatially autocorrelated environmental factors and resource-based constraints.
+
+In the paper, \(M = 100\) realizations are generated. For each realization, the fitted regression model is
+\[
+Y = X\beta + \varepsilon,
+\]
+where
+\[
+X = [X_2, X_3, X_6, X_7, X_8, X_9, X_{10}].
+\]
+None of these covariates exactly matches the original data-generating mechanism, so this application represents a partially misspecified model.
+
+### Load the Roberts simulations
+
+```{r load-data}
+gridsize <- c(50L, 50L)
+Xvec <- seq(0, 1, len = gridsize[1])
+Yvec <- seq(0, 1, len = gridsize[2])
+grd <- expand.grid(Y = Yvec, X = Xvec)
+
+roberts_data_candidates <- c(
+  here("data", "Roberts", "Complete simulated data Ecography paper 100sim.Rdata"),
+  here("data", "Complete simulated data Ecography paper 100sim.Rdata")
+)
+roberts_data_path <- roberts_data_candidates[file.exists(roberts_data_candidates)][1]
+
+if (!is.na(roberts_data_path)) {
+  load(roberts_data_path)
+}
+```
+
+## Spatial autocorrelation of the residuals
+
+To define candidate buffer sizes, we compute the spatial autocorrelation on the residuals obtained after fitting the OLS model to each of the \(M = 100\) Roberts realizations. The average horizontal SAC is used to define \(h_{0.1}\), while the vertical SAC is also displayed to check that the two directions behave similarly. The diagonal direction is not used here.
+
+The SAC in the vertical and horizontal directions shows a very similar behavior across lags, which supports the assumption of approximate isotropy. Therefore, a single direction is sufficient for defining the buffer size. In what follows, the horizontal SAC is used to compute \(h_{0.1}\).
+
+### Define the residual and SAC functions
+
+```{r define-sac-functions}
+get_residuals <- function(data) {
+  ols <- lm(y ~ x.2 + x.3 + x.6 + x.7 + x.8 + x.9 + x.10, data = data)
+  data.frame(
+    residuals = residuals(ols),
+    x = grd$X,
+    y = grd$Y
+  )
+}
+
+correl <- function(all_data, lag_distances) {
+  X <- matrix(0, nrow = 50, ncol = 50)
+
+  for (i in 1:50) {
+    for (j in 1:50) {
+      X[i, j] <- all_data$residuals[all_data$y == Xvec[i] & all_data$x == Xvec[j]]
+    }
+  }
+
+  n <- nrow(X)
+  m <- ncol(X)
+  moy <- mean(X)
+  var_x <- sum(X * X) / (n * m) - moy * moy
+
+  Y <- X - moy
+  cor_vertical <- numeric(length(lag_distances))
+  cor_horizontal <- numeric(length(lag_distances))
+
+  for (idx in seq_along(lag_distances)) {
+    k <- idx
+
+    # correlations for the vertical direction
+    Yp <- Y[1:(n - k), 1:m]
+    Yij <- Y[(k + 1):n, 1:m]
+    nb <- (n - k) * m
+    cov <- sum(Yij * Yp) / nb
+    cor_vertical[idx] <- cov / var_x
+
+    # correlations for the horizontal direction
+    Yp <- Y[1:n, 1:(m - k)]
+    Yij <- Y[1:n, (k + 1):m]
+    nb <- n * (m - k)
+    cov <- sum(Yij * Yp) / nb
+    cor_horizontal[idx] <- cov / var_x
+  }
+
+  tibble(
+    lags = lag_distances,
+    sac_vertical = cor_vertical,
+    sac_horizontal = cor_horizontal
+  )
+}
+```
+
+### Compute or load the average SAC
+
+```{r compute-average-sac}
+sac_candidates <- c(
+  here("Results", "Roberts_data", "Spatial_autocorrelation_60x80_in_vertical_horizontal_and_diagonal_directions_sims_100_Roberts.csv"),
+  here("Results", "Roberts_data", "Spatial_autocorrelation_50x50_in_vertical_horizontal_and_diagonal_directions_sims_100_Roberts.csv")
+)
+sac_file <- sac_candidates[file.exists(sac_candidates)][1]
+
+if (!is.na(sac_file)) {
+  sac_raw <- read_csv(sac_file, show_col_types = FALSE)
+  sac_summary <- sac_raw %>%
+    dplyr::select(lags, mean_sac_vertical, mean_sac_horizontal) %>%
+    distinct() %>%
+    mutate(lags = as.numeric(lags))
+} else {
+  if (!exists("sim.data")) {
+    stop("The Roberts simulations were not loaded and the saved SAC file was not found.")
+  }
+  residuals_list <- lapply(sim.data, get_residuals)
+  lag_distances <- Xvec[2:21]
+  cor_list <- lapply(residuals_list, correl, lag_distances = lag_distances)
+
+  sac_summary <- reshape2::melt(
+    cor_list,
+    id.vars = c("sac_vertical", "sac_horizontal", "lags")
+  ) %>%
+    group_by(lags) %>%
+    summarize(
+      mean_sac_vertical = mean(sac_vertical, na.rm = TRUE),
+      mean_sac_horizontal = mean(sac_horizontal, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(lags = as.numeric(lags))
+}
+
+sac_summary <- sac_summary %>%
+  filter(lags > 0, lags <= Xvec[21]) %>%
+  mutate(sac_0_1 = abs(mean_sac_horizontal - 0.1))
+
+h_0_1_sac <- sac_summary$lags[which.min(sac_summary$sac_0_1)]
+h_0_1_sac
+```
+
+## SAC-0.1 method and ideal optimal buffer
+
+The first method selects the buffer size as the lag at which the empirical SAC is closest to 0.1, this gives \(h_{0.1}\). To evaluate this heuristic, we compare it with the ideal optimal buffer \(h_I\), defined as the minimizer of
+\[
+\mathcal{L}_{M,n}(h) = \frac{1}{M}\sum_{l=1}^M
+\left(R_{n,h}^{(l)} - R_{n,I}^{(l)}\right)^2.
+\]
+Here, \(R_{n,h}^{(l)}\) is the SLOO risk for realization \(l\), and \(R_{n,I}^{(l)}\) is the corresponding ideal predictive risk.
+
+### Load the ideal SLOO results
+
+```{r load-ideal-sloo-results}
+ideal_candidates <- c(
+  here("Results", "Roberts_data", "Results_MSE_for_all_simulations_50x50_ideal_sloo_sims_100_1_20_Roberts.csv"),
+  here("Results", "Roberts_data", "Results_MSE_for_all_simulations_50x50_ideal_SLOO_sims_100_1_20_Roberts.csv")
+)
+ideal_file <- ideal_candidates[file.exists(ideal_candidates)][1]
+
+if (is.na(ideal_file)) {
+  stop("Ideal SLOO results file not found. Please check the Results/Roberts_data directory.")
+}
+
+all_results <- read_csv(ideal_file, show_col_types = FALSE)
+```
+
+### Compute \(\mathcal{L}_{M,n}(h)\), \(h_I\), and \(h_{0.1}\)
+
+```{r compute-ideal-criterion}
+ideal_criterion <- all_results %>%
+  pivot_longer(
+    cols = starts_with("MSE.LOO"),
+    names_to = "buffer",
+    values_to = "MSE.LOO"
+  ) %>%
+  mutate(
+    buffer = str_replace_all(buffer, "MSE.LOO.", ""),
+    buffer = as.numeric(buffer),
+    SQ_diff = (MSE.LOO - mse.ideal)^2
+  ) %>%
+  dplyr::select(buffer, SQ_diff) %>%
+  group_by(buffer) %>%
+  summarize(SS = mean(SQ_diff, na.rm = TRUE), .groups = "drop") %>%
+  mutate(
+    minSS = min(SS, na.rm = TRUE),
+    OptBuffer = ifelse(SS == minSS, buffer, NA_real_)
+  )
+
+plotdata <- ideal_criterion %>%
+  filter(buffer > 0) %>%
+  mutate(buffer_join = round(buffer, 8)) %>%
+  left_join(
+    sac_summary %>%
+      filter(lags < 0.4) %>%
+      mutate(buffer_join = round(lags, 8)),
+    by = "buffer_join"
+  ) %>%
+  arrange(buffer)
+
+h_I <- plotdata$buffer[which.min(plotdata$SS)]
+h_0_1 <- plotdata$buffer[which.min(abs(plotdata$mean_sac_horizontal - 0.1))]
+SAC_at_h_I <- plotdata$mean_sac_horizontal[which.min(plotdata$SS)]
+
+list(
+  h_I = h_I,
+  h_0_1 = h_0_1,
+  SAC_at_h_I = SAC_at_h_I,
+  L_at_h_I = min(plotdata$SS, na.rm = TRUE)
+)
+```
+
+For the Roberts data application, the ideal optimal buffer is \(h_I = `r round(h_I, 6)`\), while the SAC-0.1 heuristic gives \(h_{0.1} = `r round(h_0_1, 6)`\). The SAC at \(h_I\) is approximately `r round(SAC_at_h_I, 2)`.
+
+### Plot \(\mathcal{L}_{M,n}(h)\) and the average SAC
+
+```{r plot-optimal-h-sac, fig.width=12, fig.height=5, fig.cap="Plots of $\\mathcal{L}_{M,n}(h)$ (left) and average SAC (right) for the Roberts data. The optimal buffer $h_I$ is indicated by the vertical red line, and $h_{0.1}$ is indicated by the vertical blue line."}
+p1 <- ggplot(plotdata) +
+  geom_line(aes(x = as.numeric(buffer), y = SS), color = "black", linewidth = 1) +
+  geom_vline(xintercept = h_0_1, color = "darkblue", linewidth = 1) +
+  geom_vline(xintercept = h_I, color = "red", linewidth = 1) +
+  theme_minimal(base_size = 12) +
+  theme(legend.title = element_blank(), legend.position = "none") +
+  labs(x = "h", y = expression(widehat(L)(h)))
+
+p2 <- ggplot(plotdata) +
+  geom_line(aes(x = as.numeric(buffer), y = mean_sac_horizontal, color = "Horizontal"), linewidth = 1) +
+  geom_line(aes(x = as.numeric(buffer), y = mean_sac_vertical, color = "Vertical"), linewidth = 1) +
+  geom_vline(xintercept = h_I, color = "red", linewidth = 1) +
+  geom_vline(xintercept = h_0_1, color = "darkblue", linewidth = 1) +
+  geom_point(x = h_I, y = SAC_at_h_I, size = 2) +
+  annotate(
+    "text",
+    x = h_I + 0.01,
+    y = SAC_at_h_I,
+    label = round(SAC_at_h_I, digits = 2),
+    size = 3
+  ) +
+  scale_color_manual(values = c("Horizontal" = "black", "Vertical" = "grey50")) +
+  scale_y_continuous(limits = c(-0.5, 1)) +
+  labs(x = "h", y = "Average SAC", color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    legend.position = "top"
+  )
+
+ggpubr::ggarrange(p1, p2, nrow = 1, ncol = 2)
+```
+
+The left panel shows the ideal discrepancy criterion and the right panel shows the average SAC. The red line represents \(h_I\), while the blue line represents \(h_{0.1}\). Showing both the horizontal and vertical SAC confirms that the two directions behave similarly, which supports the use of a circular buffer.
+
+## Parametric bootstrap method
+
+The previous section compares the SAC-0.1 rule with the ideal optimal buffer \(h_I\), which is available here because the Roberts example contains \(M = 100\) simulated landscapes. In practice, only one realization is usually available. The parametric bootstrap replaces the unavailable independent copies by bootstrap copies generated from a fitted regression model and a fitted residual covariance structure.
+
+For each selected Roberts realization, the bootstrap procedure used in the script is:
+
+1. fit the OLS model and extract \(\hat\beta\),  
+2. estimate the residual variogram and fit a parametric covariance model,  
+3. simulate \(B = 499\) bootstrap residual fields from the fitted covariance model,  
+4. construct bootstrap responses \(Y^{\star(b)} = X\hat\beta + \varepsilon^{\star(b)}\),  
+5. compute the ideal bootstrap risk and the sample SLOO risk for each candidate buffer.  
+
+The chunks below document the bootstrap functions used for the Roberts analysis. They are not evaluated in this report because the full bootstrap is computationally expensive; the saved output generated by the script is loaded in the next section.
+
+### Bootstrap helper functions used in the Roberts script
+
+```{r bootstrap-functions, eval=FALSE}
+# Global objects used by the original Roberts bootstrap script:
+# - grd: 50 x 50 spatial grid
+# - hat_beta: OLS coefficients fitted on one Roberts realization
+# - nugget_sill, matern_sill, matern_range: fitted variogram parameters
+
+simulate <- function(i, data.used) {
+  variogram.model <- ~ RMnugget(var = nugget_sill) +
+    RMexp(scale = matern_range, var = matern_sill)
+
+  error.hat.sigma <- RandomFields::RFsimulate(variogram.model, x = grd, n = 1)
+  data <- error.hat.sigma@data
+  estoc <- data$variable1
+
+  z <- hat_beta[1] +
+    hat_beta[2] * data.used$x.2 +
+    hat_beta[3] * data.used$x.3 +
+    hat_beta[4] * data.used$x.6 +
+    hat_beta[5] * data.used$x.7 +
+    hat_beta[6] * data.used$x.8 +
+    hat_beta[7] * data.used$x.9 +
+    hat_beta[8] * data.used$x.10 +
+    estoc
+
+  data.frame(
+    y = z,
+    x.2 = data.used$x.2,
+    x.3 = data.used$x.3,
+    x.6 = data.used$x.6,
+    x.7 = data.used$x.7,
+    x.8 = data.used$x.8,
+    x.9 = data.used$x.9,
+    x.10 = data.used$x.10,
+    error = estoc,
+    X = error.hat.sigma@coords[, 1],
+    Y = error.hat.sigma@coords[, 2],
+    sim = i
+  )
+}
+
+get_residuals_bootstrap <- function(data) {
+  ols <- lm(y ~ x.2 + x.3 + x.6 + x.7 + x.8 + x.9 + x.10, data = data)
+  data.frame(
+    residuals = residuals(ols),
+    x = data$X,
+    y = data$Y
+  )
+}
+```
+
+### Generate bootstrap copies
+
+```{r generate-bootstrap-copies, eval=FALSE}
+n.sims <- 499
+
+sims_list <- lapply(
+  as.list(seq_len(n.sims)),
+  simulate,
+  data.used = data
+)
+
+all_data <- do.call(rbind, sims_list)
+```
+
+The simulated bootstrap copies preserve the fitted mean structure through \(X\hat\beta\), while the residual spatial dependence is reproduced through the fitted covariance model. These bootstrap copies are then used to approximate the ideal risk and to compute the SLOO risk for the candidate buffers.
+
+## Bootstrap SLOO risk estimation
+
+For computational reasons, and as described in the paper, the SLOO risk is computed on a random subset corresponding to \(p=0.5\) of the locations. Thus, for each bootstrap copy, only \(n_p = \lfloor pn \rfloor\) validation locations are used.
+
+For each candidate buffer \(h\), the bootstrap criterion is
+\[
+\mathcal{L}^{\star}_{B,n_p}(h)
+= \frac{1}{B}\sum_{b=1}^{B}
+\left(R^{\star(b)}_{n_p,h} - R^{\star(b)}_{n,I}\right)^2.
+\]
+The bootstrap-selected buffer is
+\[
+h^{\star}_{I,p} = \arg\min_h \mathcal{L}^{\star}_{B,n_p}(h).
+\]
+
+### Structure of the bootstrap SLOO computation
+
+```{r bootstrap-sloo-computation, eval=FALSE}
+p <- 0.5
+
+cv_results <- foreach::foreach(
+  i = seq_len(n.sims),
+  .combine = rbind,
+  .packages = c("dplyr", "fields")
+) %dopar% {
+  data.used <- sims_list[[i]]
+  n <- nrow(data.used)
+  data.used$id <- seq_len(n)
+
+  ideal.pred <- all_data[all_data$sim != i, ]
+  model_i <- lm(y ~ x.2 + x.3 + x.6 + x.7 + x.8 + x.9 + x.10, data = data.used)
+  pred_i <- predict(model_i, ideal.pred)
+  mse.ideal <- mean((pred_i - ideal.pred$y)^2)
+
+  centers <- sample(seq_len(n), size = floor(n * p), replace = FALSE)
+
+  loo_by_buffer <- data.frame(Model = "LM")
+
+  for (dist.buffer in buffer.list) {
+    center_errors <- rep(NA_real_, length(centers))
+
+    for (k.idx in seq_along(centers)) {
+      k <- centers[k.idx]
+      test_data <- data.used[k, , drop = FALSE]
+
+      foo.dist <- fields::rdist(
+        as.matrix(data.used[, c("X", "Y")]),
+        as.matrix(test_data[, c("X", "Y")])
+      )
+
+      keep <- as.vector(foo.dist > dist.buffer)
+      keep[k] <- FALSE
+
+      train_data <- data.used[keep, , drop = FALSE]
+      if (nrow(train_data) < 10) next
+
+      model_k <- lm(y ~ x.2 + x.3 + x.6 + x.7 + x.8 + x.9 + x.10, data = train_data)
+      center_errors[k.idx] <- predict(model_k, test_data) - test_data$y
+    }
+
+    loo_by_buffer[[paste0("MSE.LOO.", dist.buffer)]] <- mean(center_errors^2, na.rm = TRUE)
+  }
+
+  data.frame(SIM = i, mse.ideal = mse.ideal, loo_by_buffer)
+}
+```
+
+The full bootstrap SLOO computation requires many repeated model fits and is therefore not rerun inside the report. Instead, the saved output produced by `018_bootstrap_risk_estimation_SLOO_Roberts.R` is loaded below.
+
+## Parametric bootstrap results
+
+
+### Load bootstrap SLOO results and compute \(h^{\star}_{I,p}\)
+
+```{r load-bootstrap-results}
+bootstrap_dirs <- c(
+  here("Results", "bootstrap", "Roberts_data"),
+  here("Results", "bootstrap")
+)
+bootstrap_dirs <- bootstrap_dirs[dir.exists(bootstrap_dirs)]
+
+bootstrap_files <- unlist(lapply(
+  bootstrap_dirs,
+  list.files,
+  pattern = "^Results_MSE_bootstrap_499_50x50_sim.*gstat_Roberts\\.csv$",
+  full.names = TRUE
+))
+
+if (length(bootstrap_files) > 0) {
+  h_bootstrap_df <- lapply(bootstrap_files, function(f) {
+    all_results_boot <- read.csv(f)
+
+    boot_criterion <- all_results_boot %>%
+      pivot_longer(
+        cols = starts_with("MSE.LOO"),
+        names_to = "buffer",
+        values_to = "MSE.LOO"
+      ) %>%
+      mutate(
+        buffer = str_replace_all(buffer, "MSE.LOO.", ""),
+        buffer = as.numeric(buffer),
+        SQ_diff = (MSE.LOO - mse.ideal)^2
+      ) %>%
+      dplyr::select(buffer, SQ_diff) %>%
+      group_by(buffer) %>%
+      summarize(SS = mean(SQ_diff, na.rm = TRUE), .groups = "drop")
+
+    data.frame(
+      file = basename(f),
+      h_bootstrap = boot_criterion$buffer[which.min(boot_criterion$SS)]
+    )
+  }) %>%
+    bind_rows()
+} 
+
+
+```
+
+### Plot the distribution of bootstrap-selected buffers
+
+```{r plot-bootstrap-distribution, fig.width=7, fig.height=6, fig.cap="Counts of parametric bootstrap estimates $h^{\\star}_{I,p}$ with $B=499$ and $p=0.5$ for the Roberts data. The red vertical line represents the ideal optimal buffer $h_I$."}
+max_hist <- max(table(cut(h_bootstrap_df$h_bootstrap, breaks = seq(0, 0.2, by = 0.01))))
+max_line <- max(plotdata$SS, na.rm = TRUE)
+scale_factor <- max_hist / max_line
+
+ggplot(h_bootstrap_df) +
+  geom_histogram(aes(x = h_bootstrap), binwidth = 0.01, fill = "gray80", color = "black") +
+  geom_line(
+    data = plotdata,
+    aes(x = as.numeric(buffer), y = SS * scale_factor),
+    color = "black",
+    linewidth = 1
+  ) +
+  geom_vline(xintercept = h_I, color = "red", linetype = "dashed") +
+  scale_y_continuous(
+    name = "Bootstrap count",
+    sec.axis = sec_axis(~ . / scale_factor, name = expression(widehat(L)(h)))
+  ) +
+  labs(x = expression(h[I]^"*")) +
+  xlim(0, 0.2) +
+  theme_minimal() +
+  theme(
+    axis.text = element_text(size = 12),
+    axis.text.x = element_text(size = 14),
+    axis.title = element_text(size = 14, face = "bold"),
+    legend.position = "none"
+  )
+```
+
+The bootstrap estimates \(h^{\star}_{I,p}\) are concentrated around the ideal optimal buffer \(h_I = `r round(h_I, 6)`\), with the true value falling within the range of the bootstrap estimates. 
+
+## Summary
+
+For the Roberts data application, the SAC-0.1 method gives \(h_{0.1} = `r round(h_0_1, 6)`\), and the ideal SLOO criterion gives \(h_I = `r round(h_I, 6)`\). The bootstrap procedure, run with \(B=499\) and \(p=0.5\), produces estimates \(h^{\star}_{I,p}\) that include the ideal buffer within their observed range.
+
+Despite the partial model misspecification in the Roberts data, the SAC-0.1 heuristic approximates \(h_I\) well, and the parametric bootstrap provides a complementary assessment of the uncertainty in the selected buffer.
