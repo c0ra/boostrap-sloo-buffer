@@ -5,6 +5,7 @@ date: "2026-04-24"
 output:
   bookdown::html_document2:
     number_sections: false
+bibliography: references.bib
 ---
 
 ```{r setup, include=FALSE}
@@ -13,11 +14,11 @@ knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
 
 ## Overview
 
-This report reproduces the Roberts data application reported in the paper. The Roberts example consists of species--abundance landscapes generated on a \(50 \times 50\) lattice. It is used to illustrate the behavior of the SAC-0.1 heuristic and of the parametric bootstrap procedure under realistic constraints, including partial model misspecification.
+The Roberts example follows the simulation framework introduced in @roberts2017crossvalidation. The Roberts example consists of species--abundance landscapes generated on a \(50 \times 50\) lattice. 
 
 The fitted model uses the covariates `x.2`, `x.3`, `x.6`, `x.7`, `x.8`, `x.9`, and `x.10`, while the response is `y`. As in the paper, the results are summarized over the simulated Roberts landscapes, rather than for a single selected realization.
 
-The workflow is as follows:
+The goal of this report is to provide additional empirical evidence for the proposed buffer-selection methodology by reproducing the Roberts simulation study and illustrating how the SAC-based heuristic and the parametric bootstrap approach behave under spatial dependence and model misspecification. The workflow is as follows:
 
 1. load the Roberts simulations and SLOO result files,  
 2. compute the residual spatial autocorrelation (SAC) over the simulated landscapes,  
@@ -25,14 +26,14 @@ The workflow is as follows:
 4. compute the ideal discrepancy criterion \(\mathcal{L}_{M,n}(h)\),  
 5. compare \(h_{0.1}\) with the ideal optimal buffer \(h_I\),  
 6. describe the parametric bootstrap data-generation and SLOO estimation steps,  
-7. summarize the bootstrap estimates \(h^{\star}_{I,p}\) obtained with \(B = 499\) and \(p = 0.5\).  
+7. summarize the bootstrap estimates \(h^{\star}_{I,p}\) obtained with \(B = 499\) bootstrap copies and \(p = 0.5\) (that is, 50\% of the available observations are used in the SLOO procedure for computational reasons).   
 
 ### Load packages
 
 ```{r packages}
 required_pkgs <- c(
   "dplyr", "ggplot2", "readr", "tidyr", "stringr",
-  "reshape2", "ggpubr", "here", "knitr"
+  "reshape2", "ggpubr", "here", "knitr", "scales"
 )
 missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing_pkgs) > 0) {
@@ -48,7 +49,227 @@ invisible(lapply(required_pkgs, library, character.only = TRUE))
 
 ## Data generation
 
-In Roberts et al., both the explanatory variables and the response are generated on a \(50 \times 50\) lattice. The setup emulates species--abundance data driven by spatially autocorrelated environmental factors and resource-based constraints.
+In Roberts et al., both the explanatory variables and the response are generated on a \(50 \times 50\) lattice. The setup emulates species--abundance data driven by spatially autocorrelated environmental factors and resource-based constraints. Here we use the same code that appears in the appendix of  Roberts et al. 2018 paper https://www.ecography.org/appendix/ecog-02881.
+13 variables are simulated; some of them will be used to simulate the resulting  field $\mathbf{Y}$; the others will be used as covariates in the estimation procedure. 
+ 
+\begin{itemize}
+    \item $X_1$: an environmental factor (e.g., soil or topography), reprensented as a Gaussian random field (GRF) with exponential covariance (variance $= 0.1$, scale $= 0.1$);
+    \item $X_2$: precipitation, as a GRF with exponential (variance $= 0.3$, scale $= 0.1$);
+    \item $X_3$: temperature, as a GRF with Gaussian covariance (variance $= 0.1$, scale $= 0.3$);
+    \item $X_4$: a binary variable variable representing a disease with 1 where it occurs.   Values above the 0.95-th  quantile of the 
+ratio $\frac{X_2}{X_3}$ lead to a 1 in $X_4$. It represents the effect of a disease that excludes the species at the warmest and
+wettest locations; 
+ \item $X_5=  X_1 + X_2 + X_3 + X_2 \times X_3$;   it aggregates $X_1,X_2$ and $X_3$ along with their interaction, representing  composite variable related to food availability.  
+    \item $X_6,\ X_7,\ X_8$: more environmental variables, as GRF   with exponential covariance (variance $= 0.1$, scale $= 0.1$);
+    \item $X_9, \ X_{10}$: more environmental variables  with exponential covariance (variance $= 0.1$, scale $= 0.3$); 
+  
+    \item $X_{11} = \frac{X_2}{X_3 + const.} $,  indicates water availability
+    \item $
+    X_{12} = \frac{1}{\sqrt{2\pi}} \exp\left(-\frac{X_3^2}{4}\right)$, reflects dependence on temperature; 
+    \item $
+    X_{13} = \frac{1}{\sqrt{2\pi}} \exp\left(-\frac{X_2^2}{4}\right)$, reflects  dependence on water. 
+\end{itemize}
+
+```{r simulate-roberts-data}
+# Set the number of simulated surfaces to run
+n.sims <- 100
+
+# Build the base grids
+gridsize = c(50L, 50L)
+Xvec <- seq(0, 1, len = gridsize[1])
+Yvec <- seq(0, 1, len = gridsize[2])
+grd <- expand.grid(Y = Yvec, X = Xvec)
+lon <- grd$X
+lat <- grd$Y
+
+
+
+# ## Simulate landscapes
+# # LOOP for all simulated surfaces
+# for(i in 1:n.sims){
+# 
+#   ## FIRST, smulate the spatially structured environment
+# 
+#   # Some other env var is just standard (could be soil or topography or whatever)
+#   expCov <- RMexp(var = 0.1, scale = 0.1)
+#   x.1 <- as.vector(t(RFsimulate(expCov, x = Xvec, y = Yvec, spConform = FALSE)))
+#   x.1 <- scale(x.1)
+# 
+#   # "Precip" has a higher variance
+#   expCov <- RMexp(var = 0.3, scale = 0.1)
+#   x.2 <- as.vector(t(RFsimulate(expCov, x = Xvec, y = Yvec, spConform = FALSE)))
+#   x.2 <- scale(x.2)
+# 
+#   # "Temp" has a longer range
+#   expCov <- RMgauss(var = 0.1, scale = 0.3) #0.4 was a bit much
+#   x.3 <- as.vector(t(RFsimulate(expCov, x = Xvec, y = Yvec, spConform = FALSE)))
+#   x.3 <- scale(x.3)
+# 
+# 
+#   ## SECOND, simulate the biotic interaction and the disease
+# 
+#   # Prevalence of disease
+#   p.d <- 0.05
+# 
+#   # Add constant to x.2 and x.3 to keep them positive
+#   t.ps <- -floor(min(x.2, x.3))
+# 
+#   # Set up disease with 1 where it occurs
+#   x.4 <- rep(1, prod(gridsize))
+# 
+#   # Change locations to zero where the ratio of precip to temp isn't large enough to be
+#   # in the percentile specified by prevalence (the top wet and warm locations have disease)
+#   x.4[((x.2 + t.ps)/(x.3 + t.ps)) < quantile(((x.2 + t.ps)/(x.3 + t.ps)), (1 - p.d))] <- 0
+# 
+#   # Putting in "food" as a linear combination of previous variables
+#   x.5 <- (x.1 + x.2 + x.3 + x.2*x.3)
+#   x.5 <- scale(x.5)
+# 
+#   #  Add more "normal" variables as additional material for overfitting
+#   expCov <- RMexp(var = 0.1, scale = 0.1)
+#   x.6 <- as.vector(t(RFsimulate(expCov, x = Xvec, y = Yvec, spConform = FALSE)))
+#   x.6 <- scale(x.6)
+#   x.7 <- as.vector(t(RFsimulate(expCov, x = Xvec, y = Yvec, spConform = FALSE)))
+#   x.7 <- scale(x.7)
+#   x.8 <- as.vector(t(RFsimulate(expCov, x = Xvec, y = Yvec, spConform = FALSE)))
+#   x.8 <- scale(x.8)
+#   expCov <- RMgauss(var = 0.1, scale = 0.3)
+#   x.9 <- as.vector(t(RFsimulate(expCov, x = Xvec, y = Yvec, spConform = FALSE)))
+#   x.9 <- scale(x.9)
+#   expCov <- RMgauss(var = 0.1, scale = 0.3)
+#   x.10 <- as.vector(t(RFsimulate(expCov, x = Xvec, y = Yvec, spConform = FALSE)))
+#   x.10 <- scale(x.10)
+# 
+# 
+#   ## THIRD, smulate the species
+# 
+#   # Species should depend linearly on food (x.5).
+#   # Species should be limited by an interaction between precip and temp.
+#   # In reality, water potential depends linearly on temp, but temp is in K, so the
+#   # real variance is small and relatively unimportant compared to precip. I will simulate that
+#   # here by turning the simulated temp into somewhat realistic temp and then doing calcs (precip/temp)
+#   # as if it were in K (so add 273 first and in the end standardize the variable again)
+#   # dependence on temp is unimodal f(x) = 1/(sqrt(2*pi)*sigma)*e^(-((x - mean)^2/(2*sigma^2)))
+#   # I'll have sigma = 1 here and mean = 0
+# 
+#   # "water availability"
+#   x.11 <- x.2/(x.3 + 273)
+#   x.11 <- scale(x.11)
+# 
+#   # Gaussian dependence on temperature
+#   x.12 <- 1/(sqrt(2*pi))*exp(-(x.3^2/4))
+#   x.12 <- scale(x.12)
+# 
+#   # Gaussian dependence on water
+#   x.13 <- 1/(sqrt(2*pi))*exp(-(x.2^2/4))
+#   x.13 <- scale(x.13)
+# 
+#   # x.1 = some standard var such as soil - unknown to model
+#   # x.5 = "food" a combination of x.1, x.2, x.3 and x.2*x.3
+#   # x.12 and x.13, Gaussian response of temp and precip
+#   y <- x.1 + x.5 + x.12 + x.13 + x.6
+#   y <- scale(y)
+# 
+#   # Then use the water potential as limiting factor by reducing y to water potential where
+#   # water potential is lower (x.11, "water potential" derived from x.2 and x.3)
+#   y[y>x.11] <- x.11[y>x.11]
+#   y[x.4 == 1] <- min(y)
+# 
+#   # Empty list for simulated landscapes (created on first loop)
+#   if(i==1){sim.data <- list()}
+#   sim.data[[i]] <- data.frame(y, mget(paste0("x.", 1:13)))
+# 
+# } # LOOP for all simulated surfaces
+# 
+# # Save the simulated data
+#  save(sim.data, file="data/Roberts/Complete simulated data Ecography paper 100sim.Rdata")
+
+
+```
+
+
+```{r plot-roberts-data}
+
+roberts_data_candidates <- c(
+  here("data", "Roberts", "Complete simulated data Ecography paper 100sim.Rdata"),
+  here("data", "Complete simulated data Ecography paper 100sim.Rdata")
+)
+roberts_data_path <- roberts_data_candidates[file.exists(roberts_data_candidates)][1]
+
+if (!is.na(roberts_data_path)) {
+  load(roberts_data_path)
+}
+
+
+data.used <- sim.data[[1]]
+
+gridsize <- c(50L, 50L)
+
+coord <- expand.grid(
+  x = seq(0, 1, length.out = gridsize[1]),
+  y = seq(0, 1, length.out = gridsize[2])
+)
+
+# Combine coordinates with the simulated field
+plot_df <- bind_cols(coord, as.data.frame(data.used))
+
+theme_spatial <- theme_minimal(base_size = 17) +
+  theme(
+    panel.grid = element_blank(),
+    axis.title = element_text(size = 18, face = "bold"),
+    axis.text = element_text(size = 14, colour = "grey25"),
+    plot.title = element_text(size = 21, face = "bold", hjust = 0),
+    plot.subtitle = element_text(size = 15, colour = "grey35", hjust = 0),
+    legend.title = element_text(size = 16, face = "bold"),
+    legend.text = element_text(size = 14),
+    legend.key.height = unit(1.0, "cm"),
+    plot.margin = margin(10, 12, 10, 12)
+  )
+
+# Plot ----
+p_roberts_landscape <- ggplot(plot_df, aes(x = x, y = y...2, fill = y...3)) +
+  geom_raster() +
+  coord_equal(expand = FALSE) +
+  scale_fill_viridis_c(
+    option = "D",
+    name = "y",
+    breaks = pretty_breaks(n = 5),
+    labels = label_number(accuracy = 0.1)
+  ) +
+  labs(
+    title = "Simulated species-abundance landscape",
+    x = "x",
+    y = "y"
+  ) +
+  theme_spatial
+
+p_roberts_landscape
+```
+
+The species–abundance field $Y$ is modeled as
+\[
+Y = X_1 + X_5 + X_6 + X_{12} + X_{13},
+\]
+subject to two resource-based constraints:
+\[
+Y = X_{11} \quad \text{if } Y > X_{11}, \qquad 
+Y = \min(Y) \quad \text{if } X_4 = 1.
+\]
+All variables are scaled. 
+
+
+
+\textbf{Fitted model and experimental design}
+
+We generated $M = 100$ realizations of $\mathbf{Y}$ and, for each one, fitted a linear model
+\[
+\mathbf{Y} = \mathbf{X} \boldsymbol\beta + \boldsymbol\varepsilon,
+\]
+where $\mathbf{X} = [X_2, X_3, X_6, X_7, X_8, X_9, X_{10}]$. 
+
+None of these covariates precisely matches the original data-generating mechanism, thereby representing a partially misspecified model. This design tests how well our buffer-size selection methods adapt to realistic conditions in which relevant covariates or interactions may be omitted or approximated.
+
+
 
 In the paper, \(M = 100\) realizations are generated. For each realization, the fitted regression model is
 \[
@@ -60,24 +281,6 @@ X = [X_2, X_3, X_6, X_7, X_8, X_9, X_{10}].
 \]
 None of these covariates exactly matches the original data-generating mechanism, so this application represents a partially misspecified model.
 
-### Load the Roberts simulations
-
-```{r load-data}
-gridsize <- c(50L, 50L)
-Xvec <- seq(0, 1, len = gridsize[1])
-Yvec <- seq(0, 1, len = gridsize[2])
-grd <- expand.grid(Y = Yvec, X = Xvec)
-
-roberts_data_candidates <- c(
-  here("data", "Roberts", "Complete simulated data Ecography paper 100sim.Rdata"),
-  here("data", "Complete simulated data Ecography paper 100sim.Rdata")
-)
-roberts_data_path <- roberts_data_candidates[file.exists(roberts_data_candidates)][1]
-
-if (!is.na(roberts_data_path)) {
-  load(roberts_data_path)
-}
-```
 
 ## Spatial autocorrelation of the residuals
 
@@ -192,7 +395,7 @@ The first method selects the buffer size as the lag at which the empirical SAC i
 \mathcal{L}_{M,n}(h) = \frac{1}{M}\sum_{l=1}^M
 \left(R_{n,h}^{(l)} - R_{n,I}^{(l)}\right)^2.
 \]
-Here, \(R_{n,h}^{(l)}\) is the SLOO risk for realization \(l\), and \(R_{n,I}^{(l)}\) is the corresponding ideal predictive risk.
+Here, \(R_{n,h}^{(l)}\) is the SLOO risk for realization \(l\), and \(R_{n,I}^{(l)}\) is the corresponding ideal predictive risk. 
 
 ### Load the ideal SLOO results
 
@@ -293,7 +496,7 @@ p2 <- ggplot(plotdata) +
 ggpubr::ggarrange(p1, p2, nrow = 1, ncol = 2)
 ```
 
-The left panel shows the ideal discrepancy criterion and the right panel shows the average SAC. The red line represents \(h_I\), while the blue line represents \(h_{0.1}\). Showing both the horizontal and vertical SAC confirms that the two directions behave similarly, which supports the use of a circular buffer.
+The left panel shows the ideal discrepancy criterion and the right panel shows the average SAC. The red line represents \(h_I\), while the blue line represents \(h_{0.1}\). Showing both the horizontal and vertical SAC confirms that the two directions behave similarly, which supports the use of a circular buffer. 
 
 ## Parametric bootstrap method
 
@@ -387,10 +590,13 @@ For each candidate buffer \(h\), the bootstrap criterion is
 = \frac{1}{B}\sum_{b=1}^{B}
 \left(R^{\star(b)}_{n_p,h} - R^{\star(b)}_{n,I}\right)^2.
 \]
+Here, \(R^{\star(b)}_{n_p,h}\) denotes the bootstrap SLOO risk computed on the \(b\)-th bootstrap sample using buffer \(h\), while \(R^{\star(b)}_{n,I}\) denotes the corresponding bootstrap ideal prediction risk.
 The bootstrap-selected buffer is
 \[
 h^{\star}_{I,p} = \arg\min_h \mathcal{L}^{\star}_{B,n_p}(h).
 \]
+
+
 
 ### Structure of the bootstrap SLOO computation
 
@@ -525,11 +731,12 @@ ggplot(h_bootstrap_df) +
     legend.position = "none"
   )
 ```
-
-The bootstrap estimates \(h^{\star}_{I,p}\) are concentrated around the ideal optimal buffer \(h_I = `r round(h_I, 6)`\), with the true value falling within the range of the bootstrap estimates. 
+Figure \@ref(fig:plot-bootstrap-distribution) shows the distribution of the bootstrap-selected buffers \(h^{\star}_{I,p}\) obtained from the \(B = 499\) bootstrap replicates. The vertical red dotted line indicates the ideal optimal buffer \(h_I\). This figure illustrates the variability of the bootstrap estimator around the ideal buffer. We see that the bootstrap estimates \(h^{\star}_{I,p}\) are concentrated around the ideal optimal buffer \(h_I = `r round(h_I, 6)`\), with the true value falling within the range of the bootstrap estimates. 
 
 ## Summary
 
 For the Roberts data application, the SAC-0.1 method gives \(h_{0.1} = `r round(h_0_1, 6)`\), and the ideal SLOO criterion gives \(h_I = `r round(h_I, 6)`\). The bootstrap procedure, run with \(B=499\) and \(p=0.5\), produces estimates \(h^{\star}_{I,p}\) that include the ideal buffer within their observed range.
 
 Despite the partial model misspecification in the Roberts data, the SAC-0.1 heuristic approximates \(h_I\) well, and the parametric bootstrap provides a complementary assessment of the uncertainty in the selected buffer.
+
+# References
