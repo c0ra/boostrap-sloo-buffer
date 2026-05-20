@@ -616,7 +616,7 @@ ggplot(h_bootstrap_df) +
     legend.position = "none"
   )
 ```
-Figure \@ref(fig:plot-bootstrap-distribution) shows the distribution of the bootstrap-selected buffers \(h^{\star}_{I,p}\) obtained from the \(B = 499\) bootstrap replicates. The vertical red dotted line indicates the ideal optimal buffer \(h_I\). This figure illustrates the variability of the bootstrap estimator around the ideal buffer. We see that the bootstrap estimates \(h^{\star}_{I,p}\) are concentrated around the ideal optimal buffer \(h_I = `r round(h_I, 6)`\), with the true value falling within the range of the bootstrap estimates. 
+Figure \@ref(fig:plot-bootstrap-distribution)  the values of \(h^{\star}_{I,p}\) for 15 distinct realizations of \(Y\), using \(B = 499\) bootstrap replicates. The vertical red dotted line indicates the ideal optimal buffer \(h_I\). This figure illustrates the variability of the bootstrap estimator around the ideal buffer. We see that the bootstrap estimates \(h^{\star}_{I,p}\) are concentrated around the ideal optimal buffer \(h_I = `r round(h_I, 6)`\), with the true value falling within the range of the bootstrap estimates. 
 
 ## Summary
 
