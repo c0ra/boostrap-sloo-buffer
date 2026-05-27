@@ -197,7 +197,7 @@ if (!is.na(sac_file)) {
 
 
 
-plotdata <- sac_summary 
+plotdata <- sac_summary[1:21,]
 
 
  ggplot(plotdata) +
@@ -212,64 +212,6 @@ plotdata <- sac_summary
     legend.position = "top"
   )
 ```
-
-### Define the residual and SAC functions
-
-```{r define-sac-functions}
-get_residuals <- function(data) {
-  ols <- lm(y ~ x.2 + x.3 + x.6 + x.7 + x.8 + x.9 + x.10, data = data)
-  data.frame(
-    residuals = residuals(ols),
-    x = grd$X,
-    y = grd$Y
-  )
-}
-
-correl <- function(all_data, lag_distances) {
-  X <- matrix(0, nrow = 50, ncol = 50)
-
-  for (i in 1:50) {
-    for (j in 1:50) {
-      X[i, j] <- all_data$residuals[all_data$y == Xvec[i] & all_data$x == Xvec[j]]
-    }
-  }
-
-  n <- nrow(X)
-  m <- ncol(X)
-  moy <- mean(X)
-  var_x <- sum(X * X) / (n * m) - moy * moy
-
-  Y <- X - moy
-  cor_vertical <- numeric(length(lag_distances))
-  cor_horizontal <- numeric(length(lag_distances))
-
-  for (idx in seq_along(lag_distances)) {
-    k <- idx
-
-    # correlations for the vertical direction
-    Yp <- Y[1:(n - k), 1:m]
-    Yij <- Y[(k + 1):n, 1:m]
-    nb <- (n - k) * m
-    cov <- sum(Yij * Yp) / nb
-    cor_vertical[idx] <- cov / var_x
-
-    # correlations for the horizontal direction
-    Yp <- Y[1:n, 1:(m - k)]
-    Yij <- Y[1:n, (k + 1):m]
-    nb <- n * (m - k)
-    cov <- sum(Yij * Yp) / nb
-    cor_horizontal[idx] <- cov / var_x
-  }
-
-  tibble(
-    lags = lag_distances,
-    sac_vertical = cor_vertical,
-    sac_horizontal = cor_horizontal
-  )
-}
-```
-
-
 
 
 
